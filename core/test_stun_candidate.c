@@ -235,11 +235,37 @@ static void client_confirmation(int family,int mode){
     }
     d2k_sched_free(s);d2k_catalog_free(&c);close(sv[0]);close(sv[1]);
 }
+static void reflector_trial(int family) {
+    int sv[2];
+    if(socketpair(AF_UNIX,SOCK_STREAM,0,sv)){fails++;return;}
+    d2k_catalog c={0};
+    d2k_sched *s=d2k_sched_new(&c,sv[0],0x2e);
+    if(!s){fails++;close(sv[0]);close(sv[1]);return;}
+    d2k_ev e={0};
+    e.kind=D2K_EV_SUSPECT;e.code=D2K_SUSPECT_SILENT;e.num=24;
+    e.client_side=D2K_CLIENT_SIDE_LOW;e.client_shape=D2K_LINK_SHAPE_VOICE;
+    e.planned=D2K_LINK_PLANNED_NO;e.family=family;e.transport=17;
+    e.low_port=49001;e.high_port=599;
+    inet_pton(family==6?AF_INET6:AF_INET,family==6?"2001:db8::1":"192.0.2.1",e.low_ip);
+    inet_pton(family==6?AF_INET6:AF_INET,family==6?"2001:db8::2":"198.51.100.2",e.high_ip);
+    d2k_sched_event(s,&e);
+    task *t=test_task_at(s,0);
+    CHECK(t->state==T_STUN_CLIENT && !t->stun_trial && t->trial_installed &&
+          t->addr_probe_src_port_be==htons(49001) && t->addr_probe_dst_port_be==htons(599) &&
+          !memcmp(t->addr_probe_src_ip,e.low_ip,16) && !memcmp(t->addr_probe_dst_ip,e.high_ip,16),
+          "reflector needs a live client trial, not an unwrapped router probe");
+    if(t->state==T_STUN_CLIENT) {
+        d2k_sched_tick(s,t->stun_until_ms+1);
+        CHECK(t->state==T_FREE && !c.revision,"unanswered reflector trial must expire");
+    }
+    d2k_sched_free(s);d2k_catalog_free(&c);close(sv[0]);close(sv[1]);
+}
 int main(void){
     d2k_mark_fn saved=d2k_mark_hook;d2k_mark_hook=mark_ok;
     for(int family=4;family<=6;family+=2)for(int mode=0;mode<13;mode++)run(family,mode);
     d2k_sched_stun_run_fn saved_run=d2k_sched_stun_run_hook;
     d2k_sched_stun_run_hook=run_probe;
+    reflector_trial(4);reflector_trial(6);
     for(int family=4;family<=6;family+=2)for(int mode=0;mode<21;mode++)experiment(family,mode);
     for(int mode=0;mode<3;mode++)measured_followup(mode);
     for(int family=4;family<=6;family+=2)

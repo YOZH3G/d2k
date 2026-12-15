@@ -63,7 +63,8 @@ int d2k_link_del_bypass_family(int, const char *, uint8_t transport,
  * тело события на проводе (см. d2k_ctl.h, комментарии к D2K_EV_SUSPECT/
  * D2K_EV_EXCHANGE/D2K_EV_ACK):
  *   D2K_EV_SUSPECT:  code — код причины (D2K_SUSPECT_* из d2k_journal.h);
- *                    num  — 0.
+ *                    num  — для UDP voice SILENT длина обёртки STUN
+ *                    (0 для обычного Binding), для TCP_STALL бюджет пакетов.
  *   D2K_EV_EXCHANGE: code — тип ПЕРВОЙ пришедшей TLS-записи (§8
  *                    спецификации) — НЕ порог успеха сам по себе, см.
  *                    seen_types и d2k_ev_outer_appdata внизу файла; num —

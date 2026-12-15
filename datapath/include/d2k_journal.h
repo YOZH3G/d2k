@@ -45,6 +45,8 @@
 #define D2K_SUSPECT_RST      1  /* сброс в ответ на приветствие */
 #define D2K_SUSPECT_REPEAT   2  /* приветствие повторено */
 #define D2K_SUSPECT_SILENT   3  /* ответа на приветствие не было */
+/* SILENT, UDP voice only: num is the observed outer header length. */
+#define D2K_REFLECTOR_HEADER 24u
 #define D2K_SUSPECT_RST_CUT  4  /* чужой сброс снят защитой */
 #define D2K_SUSPECT_RST_AFTER_APP 5 /* RST после TLS app-data в любом направлении; измерить RX */
 #define D2K_SUSPECT_FIN_RETRY 6 /* повтор FIN клиента без ответа после ответа сервера
@@ -368,7 +370,7 @@ void d2k_journal_add_lateobs(d2k_journal *j, uint64_t at_ns, const d2k_key *key,
                              const uint8_t token[D2K_TRIAL_ID_LEN]);
 
 void d2k_journal_add_suspect_request(d2k_journal *, uint64_t, const d2k_key *,
-    uint8_t, const d2k_jrn_detail *, const d2k_udp_request_context *);
+    uint8_t, uint32_t, const d2k_jrn_detail *, const d2k_udp_request_context *);
 
 /* Snapshot the observed execution before the flow can be replaced. */
 void d2k_journal_add_suspect_bound(d2k_journal *, uint64_t, const d2k_key *,

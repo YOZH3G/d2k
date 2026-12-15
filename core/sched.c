@@ -855,6 +855,7 @@ typedef struct {
        от имени не зависит. Выдумывать имя запрещено (D2K_SPEC). */
     int         by_addr;
     int         stun_target;
+    int         stun_reflector;
     /* ПОТОК БЕЗ РАСПОЗНАННОГО ПРОТОКОЛА (этап 12): опыт — собственный план
        этого адреса на ПОВТОРЕ первого сегмента клиента (точная пробная запись
        порта клиента, форма RAW), доказательство — ответ сервера на то же
@@ -10635,6 +10636,8 @@ static int stun_plan_compatible(const char *text) {
     return ok;
 }
 
+static int stun_client_start(d2k_sched *s, task *t, int64_t now_ms);
+
 static int stun_candidate_start(d2k_sched *s, task *t, int64_t now_ms) {
     uint8_t target[16] = {0};
     int af = t->family == 6 ? AF_INET6 : AF_INET;
@@ -10659,18 +10662,31 @@ static int stun_candidate_start(d2k_sched *s, task *t, int64_t now_ms) {
         }
     }
     char generated[256];
-    if(!chosen) {
+    if(!chosen && !t->stun_reflector) {
         const uint8_t *q=t->stun_direct_request;
         if(!t->stun_direct_timeout || t->stun_fragment_attempted ||
            q[0]!=0 || q[1]!=1 || q[2]!=0 || q[3]!=0 ||
            q[4]!=0x21 || q[5]!=0x12 || q[6]!=0xa4 || q[7]!=0x42)return 0;
-        /* The owned failed datagram is a complete Binding request. Split at
+    }
+    if(!chosen) {
+        /* The observed failed datagram is a complete Binding request. Split at
            its payload boundary (UDP header length 8), preserving all STUN
            bytes for endpoint reassembly. ipfrag 1 is that nonoverlapping,
            forward operation, not a candidate list or a censorship verdict. */
         snprintf(generated,sizeof generated,"d2k-plan 1 7\nid 00000000000000000000000000000000\nproto udp voice\nipfrag 1\norder forward\n");
     }
     const char *proposal=chosen?chosen->text:generated;
+    /* A plain Binding from the router cannot represent a tagged reflector
+       exchange. Use the existing exact, expiring client lease. No peer tag
+       is copied into the controller and no synthetic request is sent. */
+    if(t->stun_reflector) {
+        if(strlen(proposal)>=sizeof t->plans[0])return 0;
+        strcpy(t->plans[0],proposal);
+        t->n_plans=1;
+        t->stun_fragment_attempted=!chosen;
+        t->stun_own_attempted=chosen!=NULL;
+        return stun_client_start(s,t,now_ms);
+    }
     char wire[sizeof t->plans[0]], hex[sizeof t->plans[0] * 2], err[160];
     if (strlen(proposal) >= sizeof wire || fresh_trial_id(t->stun_trial_id) ||
         fresh_trial_id(t->stun_plan_id)) return 0;
@@ -10729,7 +10745,8 @@ static int stun_client_start(d2k_sched *s, task *t, int64_t now_ms) {
     memset(&t->voice_execution_binding,0,sizeof t->voice_execution_binding);
     t->state=T_STUN_CLIENT;
     t->stun_until_ms=now_ms+D2K_ADDR_PROBE_LEASE_MAX_MS;
-    say(s,"STUN к [%s]:%u: диагностический ответ получен; жду повтор и ответ исходного клиента под точным временным опытом",t->ip,t->port);
+    say(s,"STUN к [%s]:%u: жду повторный запрос клиента и ответ в том же потоке (%s)",
+        t->ip,t->port,t->stun_reflector ? "Telegram reflector" : "прямой STUN");
     return 1;
 }
 
@@ -11413,6 +11430,12 @@ static int launch_task(d2k_sched *s, task *t) {
     t->began_ms = 0;
     t->queued_ms = 0;
     if (t->stun_target) {
+        if (t->stun_reflector) {
+            if (t->trigger_planned==D2K_LINK_PLANNED_NO &&
+                stun_candidate_start(s,t,s->now_ms)) return 1;
+            task_reset(s,t);
+            return 0;
+        }
         stun_start(s, t);
         return t->state == T_STUN_MEASURE;
     }
@@ -12748,6 +12771,8 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     t->family = ev->family ? ev->family : 4;
     t->by_addr = by_addr;
     t->stun_target = stun_target;
+    t->stun_reflector = stun_target && ev->transport==17 &&
+        ev->code==D2K_SUSPECT_SILENT && ev->num==D2K_REFLECTOR_HEADER;
     t->trigger_code = ev->code;
     t->trigger_planned = ev->planned;
     t->trigger_executed_plan[0] = 0;

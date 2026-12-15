@@ -1,0 +1,560 @@
+diff --git a/core/include/d2k_link.h b/core/include/d2k_link.h
+index a02f544..dbe98de 100644
+--- a/core/include/d2k_link.h
++++ b/core/include/d2k_link.h
+@@ -63,7 +63,8 @@ int d2k_link_del_bypass_family(int, const char *, uint8_t transport,
+  * тело события на проводе (см. d2k_ctl.h, комментарии к D2K_EV_SUSPECT/
+  * D2K_EV_EXCHANGE/D2K_EV_ACK):
+  *   D2K_EV_SUSPECT:  code — код причины (D2K_SUSPECT_* из d2k_journal.h);
+- *                    num  — 0.
++ *                    num  — для UDP voice SILENT длина обёртки STUN
++ *                    (0 для обычного Binding), для TCP_STALL бюджет пакетов.
+  *   D2K_EV_EXCHANGE: code — тип ПЕРВОЙ пришедшей TLS-записи (§8
+  *                    спецификации) — НЕ порог успеха сам по себе, см.
+  *                    seen_types и d2k_ev_outer_appdata внизу файла; num —
+diff --git a/core/sched.c b/core/sched.c
+index 140f965..afe4000 100644
+--- a/core/sched.c
++++ b/core/sched.c
+@@ -855,6 +855,7 @@ typedef struct {
+        от имени не зависит. Выдумывать имя запрещено (D2K_SPEC). */
+     int         by_addr;
+     int         stun_target;
++    int         stun_reflector;
+     /* ПОТОК БЕЗ РАСПОЗНАННОГО ПРОТОКОЛА (этап 12): опыт — собственный план
+        этого адреса на ПОВТОРЕ первого сегмента клиента (точная пробная запись
+        порта клиента, форма RAW), доказательство — ответ сервера на то же
+@@ -10635,6 +10636,8 @@ static int stun_plan_compatible(const char *text) {
+     return ok;
+ }
+ 
++static int stun_client_start(d2k_sched *s, task *t, int64_t now_ms);
++
+ static int stun_candidate_start(d2k_sched *s, task *t, int64_t now_ms) {
+     uint8_t target[16] = {0};
+     int af = t->family == 6 ? AF_INET6 : AF_INET;
+@@ -10659,18 +10662,31 @@ static int stun_candidate_start(d2k_sched *s, task *t, int64_t now_ms) {
+         }
+     }
+     char generated[256];
+-    if(!chosen) {
++    if(!chosen && !t->stun_reflector) {
+         const uint8_t *q=t->stun_direct_request;
+         if(!t->stun_direct_timeout || t->stun_fragment_attempted ||
+            q[0]!=0 || q[1]!=1 || q[2]!=0 || q[3]!=0 ||
+            q[4]!=0x21 || q[5]!=0x12 || q[6]!=0xa4 || q[7]!=0x42)return 0;
+-        /* The owned failed datagram is a complete Binding request. Split at
++    }
++    if(!chosen) {
++        /* The observed failed datagram is a complete Binding request. Split at
+            its payload boundary (UDP header length 8), preserving all STUN
+            bytes for endpoint reassembly. ipfrag 1 is that nonoverlapping,
+            forward operation, not a candidate list or a censorship verdict. */
+         snprintf(generated,sizeof generated,"d2k-plan 1 7\nid 00000000000000000000000000000000\nproto udp voice\nipfrag 1\norder forward\n");
+     }
+     const char *proposal=chosen?chosen->text:generated;
++    /* A plain Binding from the router cannot represent a tagged reflector
++       exchange. Use the existing exact, expiring client lease. No peer tag
++       is copied into the controller and no synthetic request is sent. */
++    if(t->stun_reflector) {
++        if(strlen(proposal)>=sizeof t->plans[0])return 0;
++        strcpy(t->plans[0],proposal);
++        t->n_plans=1;
++        t->stun_fragment_attempted=!chosen;
++        t->stun_own_attempted=chosen!=NULL;
++        return stun_client_start(s,t,now_ms);
++    }
+     char wire[sizeof t->plans[0]], hex[sizeof t->plans[0] * 2], err[160];
+     if (strlen(proposal) >= sizeof wire || fresh_trial_id(t->stun_trial_id) ||
+         fresh_trial_id(t->stun_plan_id)) return 0;
+@@ -10729,7 +10745,8 @@ static int stun_client_start(d2k_sched *s, task *t, int64_t now_ms) {
+     memset(&t->voice_execution_binding,0,sizeof t->voice_execution_binding);
+     t->state=T_STUN_CLIENT;
+     t->stun_until_ms=now_ms+D2K_ADDR_PROBE_LEASE_MAX_MS;
+-    say(s,"STUN к [%s]:%u: диагностический ответ получен; жду повтор и ответ исходного клиента под точным временным опытом",t->ip,t->port);
++    say(s,"STUN к [%s]:%u: жду повторный запрос клиента и ответ в том же потоке (%s)",
++        t->ip,t->port,t->stun_reflector ? "Telegram reflector" : "прямой STUN");
+     return 1;
+ }
+ 
+@@ -11413,6 +11430,12 @@ static int launch_task(d2k_sched *s, task *t) {
+     t->began_ms = 0;
+     t->queued_ms = 0;
+     if (t->stun_target) {
++        if (t->stun_reflector) {
++            if (t->trigger_planned==D2K_LINK_PLANNED_NO &&
++                stun_candidate_start(s,t,s->now_ms)) return 1;
++            task_reset(s,t);
++            return 0;
++        }
+         stun_start(s, t);
+         return t->state == T_STUN_MEASURE;
+     }
+@@ -12748,6 +12771,8 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int
+     t->family = ev->family ? ev->family : 4;
+     t->by_addr = by_addr;
+     t->stun_target = stun_target;
++    t->stun_reflector = stun_target && ev->transport==17 &&
++        ev->code==D2K_SUSPECT_SILENT && ev->num==D2K_REFLECTOR_HEADER;
+     t->trigger_code = ev->code;
+     t->trigger_planned = ev->planned;
+     t->trigger_executed_plan[0] = 0;
+diff --git a/core/test_stun_candidate.c b/core/test_stun_candidate.c
+index 7762e1d..0aa06fe 100644
+--- a/core/test_stun_candidate.c
++++ b/core/test_stun_candidate.c
+@@ -235,11 +235,37 @@ static void client_confirmation(int family,int mode){
+     }
+     d2k_sched_free(s);d2k_catalog_free(&c);close(sv[0]);close(sv[1]);
+ }
++static void reflector_trial(int family) {
++    int sv[2];
++    if(socketpair(AF_UNIX,SOCK_STREAM,0,sv)){fails++;return;}
++    d2k_catalog c={0};
++    d2k_sched *s=d2k_sched_new(&c,sv[0],0x2e);
++    if(!s){fails++;close(sv[0]);close(sv[1]);return;}
++    d2k_ev e={0};
++    e.kind=D2K_EV_SUSPECT;e.code=D2K_SUSPECT_SILENT;e.num=24;
++    e.client_side=D2K_CLIENT_SIDE_LOW;e.client_shape=D2K_LINK_SHAPE_VOICE;
++    e.planned=D2K_LINK_PLANNED_NO;e.family=family;e.transport=17;
++    e.low_port=49001;e.high_port=599;
++    inet_pton(family==6?AF_INET6:AF_INET,family==6?"2001:db8::1":"192.0.2.1",e.low_ip);
++    inet_pton(family==6?AF_INET6:AF_INET,family==6?"2001:db8::2":"198.51.100.2",e.high_ip);
++    d2k_sched_event(s,&e);
++    task *t=test_task_at(s,0);
++    CHECK(t->state==T_STUN_CLIENT && !t->stun_trial && t->trial_installed &&
++          t->addr_probe_src_port_be==htons(49001) && t->addr_probe_dst_port_be==htons(599) &&
++          !memcmp(t->addr_probe_src_ip,e.low_ip,16) && !memcmp(t->addr_probe_dst_ip,e.high_ip,16),
++          "reflector needs a live client trial, not an unwrapped router probe");
++    if(t->state==T_STUN_CLIENT) {
++        d2k_sched_tick(s,t->stun_until_ms+1);
++        CHECK(t->state==T_FREE && !c.revision,"unanswered reflector trial must expire");
++    }
++    d2k_sched_free(s);d2k_catalog_free(&c);close(sv[0]);close(sv[1]);
++}
+ int main(void){
+     d2k_mark_fn saved=d2k_mark_hook;d2k_mark_hook=mark_ok;
+     for(int family=4;family<=6;family+=2)for(int mode=0;mode<13;mode++)run(family,mode);
+     d2k_sched_stun_run_fn saved_run=d2k_sched_stun_run_hook;
+     d2k_sched_stun_run_hook=run_probe;
++    reflector_trial(4);reflector_trial(6);
+     for(int family=4;family<=6;family+=2)for(int mode=0;mode<21;mode++)experiment(family,mode);
+     for(int mode=0;mode<3;mode++)measured_followup(mode);
+     for(int family=4;family<=6;family+=2)
+diff --git a/datapath/ctlsrv.c b/datapath/ctlsrv.c
+index 568d189..1a9198b 100644
+--- a/datapath/ctlsrv.c
++++ b/datapath/ctlsrv.c
+@@ -927,7 +927,7 @@ void d2k_ctlsrv_pump(d2k_ctl *ctl, const d2k_session *s, uint64_t *seen) {
+             /* Девятым и десятым (v12) — число при записи, u16 BE: у «TCP
+                встал на бюджете» это оценка пакетов с данными обеих сторон к
+                началу тишины, по ней контроллер сверяет полосу с бюджетом
+-               коробки цели. У остальных подозрений ноль. */
++               коробки цели. При молчании UDP voice — длина обёртки STUN. */
+             body[n++] = (uint8_t)((e->num > 0xffffu ? 0xffffu : e->num) >> 8);
+             body[n++] = (uint8_t)(e->num > 0xffffu ? 0xffffu : e->num);
+             /* Optional compatible extension: observed endpoint, not a port guess. */
+diff --git a/datapath/include/d2k_journal.h b/datapath/include/d2k_journal.h
+index 263cf3e..02771bc 100644
+--- a/datapath/include/d2k_journal.h
++++ b/datapath/include/d2k_journal.h
+@@ -45,6 +45,8 @@
+ #define D2K_SUSPECT_RST      1  /* сброс в ответ на приветствие */
+ #define D2K_SUSPECT_REPEAT   2  /* приветствие повторено */
+ #define D2K_SUSPECT_SILENT   3  /* ответа на приветствие не было */
++/* SILENT, UDP voice only: num is the observed outer header length. */
++#define D2K_REFLECTOR_HEADER 24u
+ #define D2K_SUSPECT_RST_CUT  4  /* чужой сброс снят защитой */
+ #define D2K_SUSPECT_RST_AFTER_APP 5 /* RST после TLS app-data в любом направлении; измерить RX */
+ #define D2K_SUSPECT_FIN_RETRY 6 /* повтор FIN клиента без ответа после ответа сервера
+@@ -368,7 +370,7 @@ void d2k_journal_add_lateobs(d2k_journal *j, uint64_t at_ns, const d2k_key *key,
+                              const uint8_t token[D2K_TRIAL_ID_LEN]);
+ 
+ void d2k_journal_add_suspect_request(d2k_journal *, uint64_t, const d2k_key *,
+-    uint8_t, const d2k_jrn_detail *, const d2k_udp_request_context *);
++    uint8_t, uint32_t, const d2k_jrn_detail *, const d2k_udp_request_context *);
+ 
+ /* Snapshot the observed execution before the flow can be replaced. */
+ void d2k_journal_add_suspect_bound(d2k_journal *, uint64_t, const d2k_key *,
+diff --git a/datapath/include/d2k_track.h b/datapath/include/d2k_track.h
+index 9f4a96f..238c97e 100644
+--- a/datapath/include/d2k_track.h
++++ b/datapath/include/d2k_track.h
+@@ -123,6 +123,8 @@ typedef struct {
+ #define D2K_STUN_REQUEST_SLOTS 8
+ typedef struct {
+     uint8_t txid[12];
++    /* Zero for ordinary STUN. A reflector reply reverses these two tags. */
++    uint32_t reflector_dst, reflector_src;
+     /* told — запрос уже вошёл в сообщённый эпизод молчания (см. sweep_udp_one). */
+     uint8_t valid, answered, repeated, told;
+     uint64_t started_ns;
+@@ -341,10 +343,11 @@ struct d2k_flow {
+     uint8_t  voice_ssrc[4];    /* SSRC из клиентского IP Discovery запроса */
+     uint8_t  voice_ssrc_valid;
+     uint8_t  voice_proof_told;
+-    /* The third distinct Discord Binding anchors silence even after slot eviction.
++    /* The third distinct Discord or reflector Binding anchors silence after eviction.
+      * Only the bounded request slots can attribute a response to an execution. */
+-    uint8_t  discord_bindings;
+-    uint64_t discord_third_ns;
++    uint8_t  ice_bindings;
++    uint8_t  ice_envelope;
++    uint64_t ice_third_ns;
+     uint8_t  stun_txid_valid;
+     uint8_t  stun_proof_told;
+     d2k_stun_request_slot *stun_requests; /* Set on the first STUN request. */
+diff --git a/datapath/journal.c b/datapath/journal.c
+index f1ab3fa..24dcbc8 100644
+--- a/datapath/journal.c
++++ b/datapath/journal.c
+@@ -179,9 +179,9 @@ void d2k_journal_add_refused(d2k_journal *j, uint64_t at_ns, const d2k_key *key,
+ }
+ 
+ void d2k_journal_add_suspect_request(d2k_journal *j, uint64_t at_ns,
+-    const d2k_key *key, uint8_t code, const d2k_jrn_detail *detail,
++    const d2k_key *key, uint8_t code, uint32_t num, const d2k_jrn_detail *detail,
+     const d2k_udp_request_context *request) {
+-    d2k_jrn_entry *e=add_entry(j,at_ns,key,D2K_JRN_SUSPECT,code,0,
++    d2k_jrn_entry *e=add_entry(j,at_ns,key,D2K_JRN_SUSPECT,code,num,
+                              detail,NULL,0,NULL);
+     if(!e || !request)return;
+     e->execution_id=request->execution_id;e->binding=request->binding;
+diff --git a/datapath/session.c b/datapath/session.c
+index 7674218..a577722 100644
+--- a/datapath/session.c
++++ b/datapath/session.c
+@@ -1116,8 +1116,23 @@ static void flow_fact(d2k_session *s, d2k_flow *fl, const d2k_key *key, uint64_t
+     d2k_journal_add(s->jrn, now_ns, key, D2K_JRN_FLOW, 0, 0, &det, NULL, 0, NULL);
+ }
+ 
+-static int is_stun_request(const uint8_t *d, size_t n) {
+-    return is_stun_binding(d, n, 0x0001);
++/* TelegramMessenger/tgcalls, tgcalls/v2/ReflectorPort.cpp (SendTo).
++ * Inspect the inner Binding only. Execution always uses the original datagram.
++ * The peer tag prefix is opaque and must not enter the journal. */
++typedef struct {
++    const uint8_t *data;
++    size_t len;
++    uint32_t dst, src;
++} stun_view;
++
++static stun_view stun_payload(const uint8_t *d, size_t n, uint16_t port) {
++    const size_t h=D2K_REFLECTOR_HEADER;
++    if (port >= 596 && port <= 599 && n >= h+20 &&
++        rd32(d+h+4) == 0x2112a442 && rd32(d+20) == n-h &&
++        20u + rd16(d+h+2) == n-h && rd32(d+12) && rd32(d+16)) {
++        return (stun_view){d+h, n-h, rd32(d+12), rd32(d+16)};
++    }
++    return (stun_view){d, n, 0, 0};
+ }
+ 
+ static int is_stun_response_for(const uint8_t *d, size_t n,
+@@ -1158,17 +1173,20 @@ static int is_stun_error_for(const uint8_t *d,size_t n,const uint8_t txid[12]) {
+     return 0;
+ }
+ 
+-static d2k_stun_request_slot *stun_observe_request(d2k_flow *fl, const uint8_t *txid,
++static d2k_stun_request_slot *stun_observe_request(d2k_flow *fl, stun_view view,
+                                               uint64_t now_ns, int *fresh) {
+     d2k_stun_request_slot *slot=NULL;
+     *fresh=0;
++    if (!is_stun_binding(view.data,view.len,0x0001)) return NULL;
++    const uint8_t *txid=view.data+8;
+     if (!fl->stun_requests) {
+         fl->stun_requests = fl->storage->udp.stun;
+         memset(fl->stun_requests, 0, sizeof fl->storage->udp.stun);
+     }
+     for (size_t i=0;i<D2K_STUN_REQUEST_SLOTS;i++) {
+         d2k_stun_request_slot *r=&fl->stun_requests[i];
+-        if (r->valid && !memcmp(r->txid,txid,12)) {
++        if (r->valid && r->reflector_dst==view.dst && r->reflector_src==view.src &&
++            !memcmp(r->txid,txid,12)) {
+             r->repeated=1;
+             return r;
+         }
+@@ -1179,6 +1197,7 @@ static d2k_stun_request_slot *stun_observe_request(d2k_flow *fl, const uint8_t *
+     }
+     memset(slot,0,sizeof *slot);
+     slot->valid=1;slot->started_ns=now_ns;memcpy(slot->txid,txid,12);
++    slot->reflector_dst=view.dst; slot->reflector_src=view.src;
+     *fresh=1;
+     return slot;
+ }
+@@ -1864,11 +1883,13 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
+                                 &fl->voice_request_context);
+             }
+             if (!fl->controller_probe && fl->stun_requests) {
++                stun_view reply=stun_payload(pkt+payload_off,payload_len,rd16(u));
+                 for(size_t i=0;i<D2K_STUN_REQUEST_SLOTS;i++) {
+                     d2k_stun_request_slot *r=&fl->stun_requests[i];
+-                    if(!r->valid || r->answered)continue;
+-                    int success=is_stun_response_for(pkt+payload_off,payload_len,r->txid);
+-                    if(!success && !is_stun_error_for(pkt+payload_off,payload_len,r->txid))continue;
++                    if(!r->valid || r->answered || r->reflector_dst!=reply.src ||
++                       r->reflector_src!=reply.dst)continue;
++                    int success=is_stun_response_for(reply.data,reply.len,r->txid);
++                    if(!success && !is_stun_error_for(reply.data,reply.len,r->txid))continue;
+                     r->answered=1;
+                     /* Сервер ответил на НАШ запрос — эпизод молчания окончен.
+                        Флаги потока снимаются, чтобы следующее молчание того же
+@@ -1985,9 +2006,8 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
+     /* Observe each STUN transaction before the handshake/plan fast path.
+        Later requests sent without execution must remain unbound. */
+     int new_stun_request=0;
+-    d2k_stun_request_slot *stun_request=NULL;
+-    if(is_stun_request(pkt+payload_off,payload_len))
+-        stun_request=stun_observe_request(fl,pkt+payload_off+8,now_ns,&new_stun_request);
++    stun_view request=stun_payload(pkt+payload_off,payload_len,rd16(u+2));
++    d2k_stun_request_slot *stun_request=stun_observe_request(fl,request,now_ns,&new_stun_request);
+ 
+     /* ПОВРЕЖДЕНИЕ — ДО РАННЕГО ВЫХОДА по уже разобранному приветствию.
+        Поток портится ПОСЛЕ применения плана, то есть saw_hello к этому
+@@ -2036,7 +2056,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
+        различаются только имя и форма: у QUIC имя из Initial, у голоса —
+        ярлык класса (D2K_VOICE_CLASS в d2k_plans.h про то, почему не домен и
+        не адрес). */
+-    int stun_voice = is_stun_request(pkt + payload_off, payload_len);
++    int stun_voice = stun_request != NULL;
+     int voice = discord_voice || stun_voice;
+     /* КЛАСС ГОЛОСА ДИСКОРДА — только то, что про Дискорд и доказано: IP
+        Discovery (строгая сигнатура) или STUN на медиапорт Дискорда. Прочий
+@@ -2059,8 +2079,10 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
+     }
+     if (stun_voice) {
+         fl->stun_txid_valid = 1;
+-        if (discord_class && new_stun_request && fl->discord_bindings < 3 &&
+-            ++fl->discord_bindings == 3) fl->discord_third_ns = now_ns;
++        if ((discord_class || request.src) && new_stun_request && fl->ice_bindings < 3) {
++            fl->ice_envelope=request.src ? D2K_REFLECTOR_HEADER : 0;
++            if (++fl->ice_bindings == 3) fl->ice_third_ns = now_ns;
++        }
+     }
+     if (!voice && !d2k_quic_is_initial(pkt + payload_off, payload_len)) {
+         /* UDP БЕЗ РАСПОЗНАННОГО ПРОТОКОЛА (этап 16): опыт на ПРОДОЛЖЕНИИ
+@@ -4185,10 +4207,9 @@ int d2k_session_udp_continue(d2k_session *s, uint64_t now_ns, const d2k_key *key
+        — иначе ответ STUN/голоса нечем будет доказать. Прочий STUN контекст не
+        трогаем. */
+     int new_stun_request = 0;
+-    d2k_stun_request_slot *stun_request = NULL;
+-    if (is_stun_request(datagram + payload_off, payload_len)) {
+-        stun_request = stun_observe_request(fl, datagram + payload_off + 8,
+-                                            now_ns, &new_stun_request);
++    stun_view request=stun_payload(datagram+payload_off,payload_len,rd16(u+2));
++    d2k_stun_request_slot *stun_request=stun_observe_request(fl,request,now_ns,&new_stun_request);
++    if (stun_request) {
+         new_stun_request = 1;   /* это исполнение связывает наблюдённый запрос */
+     }
+     int first_voice_request = is_discord_ip_discovery(datagram + payload_off, payload_len);
+@@ -4891,17 +4912,19 @@ static void sweep_udp_one(void *ctx, d2k_flow *f) {
+                 (f->init_low ? D2K_CLIENT_SIDE_LOW : D2K_CLIENT_SIDE_HIGH) : 0;
+             f->silence_told=1;f->suspected=1;c->told++;c->s->suspects++;
+             d2k_journal_add_suspect_request(c->s->jrn,c->now_ns,&f->key,
+-                                           D2K_SUSPECT_SILENT,&detail,&r->context);
++                                           D2K_SUSPECT_SILENT,r->reflector_src ? D2K_REFLECTOR_HEADER : 0,
++                                           &detail,&r->context);
+             return;
+         }
+         /* ICE can replace all eight IDs before the first timeout. This
+            signal concerns the silent flow only, never an evicted request. */
+-        if (f->discord_bindings == 3 && f->saw_hello && f->client_shape == D2K_PLAN_SHAPE_VOICE &&
+-            !f->rev_pkts && !(f->ct_known && f->ct_reply) && c->now_ns >= f->discord_third_ns &&
+-            c->now_ns - f->discord_third_ns >= silence_deadline(f)) {
++        if (f->ice_bindings == 3 && f->client_shape == D2K_PLAN_SHAPE_VOICE &&
++            !f->rev_pkts && !(f->ct_known && f->ct_reply) && c->now_ns >= f->ice_third_ns &&
++            c->now_ns - f->ice_third_ns >= silence_deadline(f)) {
+             f->silence_told=1;
+             c->told++;
+-            suspect(c->s,c->now_ns,&f->key,f,D2K_SUSPECT_SILENT,NULL);
++            suspect_num(c->s,c->now_ns,&f->key,f,D2K_SUSPECT_SILENT,NULL,
++                        f->ice_envelope);
+         }
+         return;
+     }
+diff --git a/datapath/test_stun_session.c b/datapath/test_stun_session.c
+index ff5b66a..f06d537 100644
+--- a/datapath/test_stun_session.c
++++ b/datapath/test_stun_session.c
+@@ -533,6 +533,101 @@ static void discord_continuous_ice(void) {
+     g_server_port=3478;
+ }
+ 
++/* ReflectorPort::SendTo: destination peer tag, sender tag, big-endian size,
++ * then the unchanged ICE packet. Only the two short tags swap on reply. */
++static int reflector_packet(d2k_session *s, unsigned id, int reply, int malformed, uint64_t ms) {
++    uint8_t txid[12]={0}, frame[56]={0}, pkt[96], out[1024];
++    d2k_result result;
++    txid[0]=(uint8_t)id;
++    frame[12]=reply ? 1 : 2;
++    frame[16]=reply ? 2 : 1;
++    size_t n=reply ? binding_response(frame+24,txid,4) : binding(frame+24,1,txid);
++    frame[23]=(uint8_t)n;
++    if (malformed==1) frame[23]++;
++    if (malformed==2) frame[16]++;
++    if (malformed==3) frame[27]=4; /* inner length exceeds envelope */
++    n=udp_packet(pkt,reply,41000,frame,n+24);
++    d2k_session_set_hook(s,reply ? D2K_HOOK_FORWARD : D2K_HOOK_POSTROUTING);
++    d2k_session_packet(s,pkt,n,ms*1000000ull,out,sizeof out,&result);
++    return result.applied;
++}
++
++static void telegram_reflector(void) {
++    g_server_port=599;
++    d2k_session *s=d2k_session_new(8,64);
++    CHECK(s!=NULL,"reflector session"); if (!s) return;
++    d2k_plan *p=NULL;
++    char err[160];
++    const uint8_t server[4]={1,2,3,4};
++    CHECK(!d2k_plan_load(plan_voice,sizeof plan_voice,&p,err,sizeof err) &&
++          !d2k_plantab_set_addr_shaped(d2k_session_plans(s),server,4,1,p,D2K_PLAN_SHAPE_VOICE),
++          "install reflector address plan");
++    CHECK(!reflector_packet(s,1,0,1,1000) && !reflector_packet(s,2,0,3,1100),
++          "bad envelope or Binding length accepted");
++    CHECK(reflector_packet(s,3,0,0,1200),"wrapped ICE missed address plan");
++    CHECK(!journal_kind(s,D2K_JRN_HELLO_SNI,0),"reflector assigned Discord class");
++    transaction_packet(s,3,1,1300);
++    reflector_packet(s,4,1,0,1400);
++    reflector_packet(s,3,1,2,1500);
++    reflector_packet(s,3,1,1,1600);
++    CHECK(!journal_kind(s,D2K_JRN_EXCHANGE,D2K_UDP_PROOF_STUN),"unrelated reflector proof");
++    reflector_packet(s,3,1,0,1700);
++    CHECK(journal_kind(s,D2K_JRN_EXCHANGE,D2K_UDP_PROOF_STUN)==1,"missing reflector proof");
++    d2k_session_free(s);
++
++    for (int mode=0;mode<5;mode++) {
++        s=d2k_session_new(8,64);
++        CHECK(s!=NULL,"reflector rotation session"); if (!s) break;
++        g_server_port=mode==3 ? 3478 : 596;
++        d2k_session_set_udp_reverse_hook(s,mode!=1);
++        for(unsigned id=1;id<=32;id++) {
++            reflector_packet(s,mode==4 ? 1 : id,0,0,1000+id*125);
++            if(mode==2 && id==5) reflector_packet(s,id,1,0,1001+id*125);
++        }
++        /* An unknown port may independently trigger generic RAW silence. */
++        d2k_session_sweep(s,5100000000ull);
++        const d2k_journal *j=d2k_session_journal(s);
++        size_t silent=0;
++        for (size_t i=0;i<d2k_journal_count(j);i++) {
++            const d2k_jrn_entry *e=d2k_journal_at(j,i);
++            if (e->kind==D2K_JRN_SUSPECT && e->code==D2K_SUSPECT_SILENT &&
++                e->d_client_shape==D2K_PLAN_SHAPE_VOICE) {
++                CHECK(e->num==24 && e->d_planned==D2K_PLANNED_NO,"missing reflector metadata");
++                silent++;
++            }
++        }
++        CHECK(silent==(mode==0 || mode==4),"rotating or repeated reflector ICE silence");
++        CHECK(!d2k_session_sweep(s,9000000000ull),"duplicate reflector silence");
++        if (mode==0) {
++            const uint8_t frag[]={'D','2','K','P',0,1,0,7,0,0,0,2,0,2,0,2,17,3,1,12,0,1,1};
++            const uint8_t trial[16]={42};
++            d2k_addr_probe_flow f={0};
++            f.family=4; f.transport=17;
++            memcpy(f.src_ip4,"\xc0\xa8\x01\x43",4);
++            memcpy(f.dst_ip4,server,4);
++            f.src_port_be=htons(41000); f.dst_port_be=htons(g_server_port);
++            p=NULL;
++            CHECK(!d2k_plan_load(frag,sizeof frag,&p,err,sizeof err) &&
++                  !d2k_plantab_set_addr_probe(d2k_session_plans(s),&f,trial,9000000000ull,15000000000ull,p),
++                  "install exact reflector trial");
++            d2k_nat_fn saved=d2k_nat_hook;
++            d2k_nat_hook=confirmed_tuple;
++            CHECK(reflector_packet(s,33,0,0,9100),"late reflector request missed trial");
++            d2k_nat_hook=saved;
++            reflector_packet(s,33,1,0,9200);
++            int proved=0;
++            for(size_t i=0;i<d2k_journal_count(j);i++) {
++                const d2k_jrn_entry *e=d2k_journal_at(j,i);
++                if(e->kind==D2K_JRN_EXCHANGE && e->code==D2K_UDP_PROOF_STUN &&
++                   e->execution_id && !memcmp(e->trial_id,trial,16)) proved++;
++            }
++            CHECK(proved==1,"late reflector exchange lost its trial identity");
++        }
++        d2k_session_free(s);
++    }
++    g_server_port=3478;
++}
++
+ static void discord_rotating_transactions(void) {
+     const uint16_t ports[] = {19331, 50004, 3478, 19331};
+     for (size_t i = 0; i < sizeof ports / sizeof ports[0]; i++) {
+@@ -701,6 +796,7 @@ int main(void) {
+     stun_suspect_direction();
+     live_trial();
+     generic_stun();
++    telegram_reflector();
+     discord_edge_ports();
+     discord_rotating_transactions();
+     discord_continuous_ice();
+diff --git a/files/S99d2k b/files/S99d2k
+index bff2f26..03b7838 100755
+--- a/files/S99d2k
++++ b/files/S99d2k
+@@ -710,7 +710,7 @@ voice_late_rule() {
+         reply) chain=$CHAIN_IN; direction=REPLY; ports=--sports ;;
+         *) return 1 ;;
+     esac
+-    "$wt" -t mangle "$1" "$chain" -p udp -m conntrack --ctdir "$direction" -m multiport "$ports" "$VOICE_PORTS" \
++    "$wt" -t mangle "$1" "$chain" -p udp -m conntrack --ctdir "$direction" -m multiport "$ports" "$late_ports" \
+         -m connbytes --connbytes "$late_from": --connbytes-dir "$2" --connbytes-mode packets \
+         -m u32 --u32 "$3" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass
+ }
+@@ -721,13 +721,13 @@ voice_late_pair() {
+         voice_late_rule -D original "$1" || return 1
+     fi
+     [ "$op" = -A ] || return 1
+-    say "VOICE_LATE: ядро не приняло правила $3, видимость только окно $VOICE_CONNBYTES"
++    say "VOICE_LATE: ядро не приняло правила $3, видимость только в начальном окне"
+     mkdir -p "$RUN" && : > "$RUN/voice-late-off.$wt.$3"
+ }
+ voice_late_rules() {
+     wt=$1; op=$2
+     [ "${VOICE_LATE:-0}" = 1 ] || return 0
+-    local late_from late_cookie discovery
++    local late_from late_cookie discovery reflector late_ports
+     if ! "$wt" -m u32 --help >/dev/null 2>&1; then
+         [ "$op" != -A ] || say "VOICE_LATE: модуля xt_u32 нет — поздние STUN и Discovery в очередь не идут, видимость только окно $VOICE_CONNBYTES"
+         return 0
+@@ -735,11 +735,14 @@ voice_late_rules() {
+     # IPv6 has no IPv4 IHL. The fixed offset is valid only with UDP directly
+     # after the base header; extension-header traffic stays on the normal path.
+     late_cookie='0>>22&0x3C@12=0x2112A442'
++    reflector='0>>22&0x3C@36=0x2112A442'
+     discovery='0>>22&0x3C@4>>16=82&&0>>22&0x3C@8'
+     case "$wt" in *ip6tables*)
+         late_cookie='4>>8&0xFF=17&&52=0x2112A442'
++        reflector='4>>8&0xFF=17&&76=0x2112A442'
+         discovery='4>>8&0xFF=17&&44>>16=82&&48'
+     ;; esac
++    late_ports=$VOICE_PORTS
+     late_from=$(( ${VOICE_CONNBYTES#0:} + 1 ))
+     if [ "$op" != -C ] || [ ! -f "$RUN/voice-late-off.$wt.stun" ]; then
+         voice_late_pair "$late_cookie" "$late_cookie" stun || return 1
+@@ -747,6 +750,13 @@ voice_late_rules() {
+     if [ "$op" != -C ] || [ ! -f "$RUN/voice-late-off.$wt.discovery" ]; then
+         voice_late_pair "$discovery=0x00010046" "$discovery=0x00020046" discovery || return 1
+     fi
++    # Telegram reflector: STUN cookie after a 24-byte envelope. The ordinary
++    # all-port UDP window already covers the first packets in both directions.
++    if [ "$op" != -C ] || [ ! -f "$RUN/voice-late-off.$wt.reflector" ]; then
++        late_ports=596:599
++        late_from=$(( ${CONNBYTES#0:} + 1 ))
++        voice_late_pair "$reflector" "$reflector" reflector || return 1
++    fi
+     return 0
+ }
+ 
+diff --git a/scripts/test-s99-firewall-stub.sh b/scripts/test-s99-firewall-stub.sh
+index eac2e67..077fc3e 100644
+--- a/scripts/test-s99-firewall-stub.sh
++++ b/scripts/test-s99-firewall-stub.sh
+@@ -1011,6 +1011,10 @@ for tool in iptables ip6tables; do
+     rules "$tool" mangle | grep -Fq -- "--connbytes 5: --connbytes-dir reply --connbytes-mode packets -m u32 --u32 $discovery=0x00020046" || fail "$tool: late Discovery reply"
+     cookie='0>>22&0x3C@12=0x2112A442'
+     [ "$tool" != ip6tables ] || cookie='4>>8&0xFF=17&&52=0x2112A442'
++    reflector='0>>22&0x3C@36=0x2112A442'
++    [ "$tool" != ip6tables ] || reflector='4>>8&0xFF=17&&76=0x2112A442'
++    rules "$tool" mangle | grep -Fq -- "--dports 596:599 -m connbytes --connbytes 9: --connbytes-dir original --connbytes-mode packets -m u32 --u32 $reflector" || fail "$tool: late reflector request"
++    rules "$tool" mangle | grep -Fq -- "--sports 596:599 -m connbytes --connbytes 9: --connbytes-dir reply --connbytes-mode packets -m u32 --u32 $reflector" || fail "$tool: late reflector reply"
+     rules "$tool" mangle | grep -Fq -- "--connbytes 5: --connbytes-dir original --connbytes-mode packets -m u32 --u32 $cookie" \
+         || fail "$tool: late STUN request rule absent with VOICE_LATE=1"
+     rules "$tool" mangle | grep -Fq -- "--connbytes 5: --connbytes-dir reply --connbytes-mode packets -m u32 --u32 $cookie" \

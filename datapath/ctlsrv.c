@@ -927,7 +927,7 @@ void d2k_ctlsrv_pump(d2k_ctl *ctl, const d2k_session *s, uint64_t *seen) {
             /* Девятым и десятым (v12) — число при записи, u16 BE: у «TCP
                встал на бюджете» это оценка пакетов с данными обеих сторон к
                началу тишины, по ней контроллер сверяет полосу с бюджетом
-               коробки цели. У остальных подозрений ноль. */
+               коробки цели. При молчании UDP voice — длина обёртки STUN. */
             body[n++] = (uint8_t)((e->num > 0xffffu ? 0xffffu : e->num) >> 8);
             body[n++] = (uint8_t)(e->num > 0xffffu ? 0xffffu : e->num);
             /* Optional compatible extension: observed endpoint, not a port guess. */

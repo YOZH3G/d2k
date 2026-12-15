@@ -1011,6 +1011,10 @@ for tool in iptables ip6tables; do
     rules "$tool" mangle | grep -Fq -- "--connbytes 5: --connbytes-dir reply --connbytes-mode packets -m u32 --u32 $discovery=0x00020046" || fail "$tool: late Discovery reply"
     cookie='0>>22&0x3C@12=0x2112A442'
     [ "$tool" != ip6tables ] || cookie='4>>8&0xFF=17&&52=0x2112A442'
+    reflector='0>>22&0x3C@36=0x2112A442'
+    [ "$tool" != ip6tables ] || reflector='4>>8&0xFF=17&&76=0x2112A442'
+    rules "$tool" mangle | grep -Fq -- "--dports 596:599 -m connbytes --connbytes 9: --connbytes-dir original --connbytes-mode packets -m u32 --u32 $reflector" || fail "$tool: late reflector request"
+    rules "$tool" mangle | grep -Fq -- "--sports 596:599 -m connbytes --connbytes 9: --connbytes-dir reply --connbytes-mode packets -m u32 --u32 $reflector" || fail "$tool: late reflector reply"
     rules "$tool" mangle | grep -Fq -- "--connbytes 5: --connbytes-dir original --connbytes-mode packets -m u32 --u32 $cookie" \
         || fail "$tool: late STUN request rule absent with VOICE_LATE=1"
     rules "$tool" mangle | grep -Fq -- "--connbytes 5: --connbytes-dir reply --connbytes-mode packets -m u32 --u32 $cookie" \

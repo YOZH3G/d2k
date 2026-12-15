@@ -179,9 +179,9 @@ void d2k_journal_add_refused(d2k_journal *j, uint64_t at_ns, const d2k_key *key,
 }
 
 void d2k_journal_add_suspect_request(d2k_journal *j, uint64_t at_ns,
-    const d2k_key *key, uint8_t code, const d2k_jrn_detail *detail,
+    const d2k_key *key, uint8_t code, uint32_t num, const d2k_jrn_detail *detail,
     const d2k_udp_request_context *request) {
-    d2k_jrn_entry *e=add_entry(j,at_ns,key,D2K_JRN_SUSPECT,code,0,
+    d2k_jrn_entry *e=add_entry(j,at_ns,key,D2K_JRN_SUSPECT,code,num,
                              detail,NULL,0,NULL);
     if(!e || !request)return;
     e->execution_id=request->execution_id;e->binding=request->binding;

@@ -123,6 +123,8 @@ typedef struct {
 #define D2K_STUN_REQUEST_SLOTS 8
 typedef struct {
     uint8_t txid[12];
+    /* Zero for ordinary STUN. A reflector reply reverses these two tags. */
+    uint32_t reflector_dst, reflector_src;
     /* told — запрос уже вошёл в сообщённый эпизод молчания (см. sweep_udp_one). */
     uint8_t valid, answered, repeated, told;
     uint64_t started_ns;
@@ -341,10 +343,11 @@ struct d2k_flow {
     uint8_t  voice_ssrc[4];    /* SSRC из клиентского IP Discovery запроса */
     uint8_t  voice_ssrc_valid;
     uint8_t  voice_proof_told;
-    /* The third distinct Discord Binding anchors silence even after slot eviction.
+    /* The third distinct Discord or reflector Binding anchors silence after eviction.
      * Only the bounded request slots can attribute a response to an execution. */
-    uint8_t  discord_bindings;
-    uint64_t discord_third_ns;
+    uint8_t  ice_bindings;
+    uint8_t  ice_envelope;
+    uint64_t ice_third_ns;
     uint8_t  stun_txid_valid;
     uint8_t  stun_proof_told;
     d2k_stun_request_slot *stun_requests; /* Set on the first STUN request. */

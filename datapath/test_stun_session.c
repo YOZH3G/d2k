@@ -533,6 +533,101 @@ static void discord_continuous_ice(void) {
     g_server_port=3478;
 }
 
+/* ReflectorPort::SendTo: destination peer tag, sender tag, big-endian size,
+ * then the unchanged ICE packet. Only the two short tags swap on reply. */
+static int reflector_packet(d2k_session *s, unsigned id, int reply, int malformed, uint64_t ms) {
+    uint8_t txid[12]={0}, frame[56]={0}, pkt[96], out[1024];
+    d2k_result result;
+    txid[0]=(uint8_t)id;
+    frame[12]=reply ? 1 : 2;
+    frame[16]=reply ? 2 : 1;
+    size_t n=reply ? binding_response(frame+24,txid,4) : binding(frame+24,1,txid);
+    frame[23]=(uint8_t)n;
+    if (malformed==1) frame[23]++;
+    if (malformed==2) frame[16]++;
+    if (malformed==3) frame[27]=4; /* inner length exceeds envelope */
+    n=udp_packet(pkt,reply,41000,frame,n+24);
+    d2k_session_set_hook(s,reply ? D2K_HOOK_FORWARD : D2K_HOOK_POSTROUTING);
+    d2k_session_packet(s,pkt,n,ms*1000000ull,out,sizeof out,&result);
+    return result.applied;
+}
+
+static void telegram_reflector(void) {
+    g_server_port=599;
+    d2k_session *s=d2k_session_new(8,64);
+    CHECK(s!=NULL,"reflector session"); if (!s) return;
+    d2k_plan *p=NULL;
+    char err[160];
+    const uint8_t server[4]={1,2,3,4};
+    CHECK(!d2k_plan_load(plan_voice,sizeof plan_voice,&p,err,sizeof err) &&
+          !d2k_plantab_set_addr_shaped(d2k_session_plans(s),server,4,1,p,D2K_PLAN_SHAPE_VOICE),
+          "install reflector address plan");
+    CHECK(!reflector_packet(s,1,0,1,1000) && !reflector_packet(s,2,0,3,1100),
+          "bad envelope or Binding length accepted");
+    CHECK(reflector_packet(s,3,0,0,1200),"wrapped ICE missed address plan");
+    CHECK(!journal_kind(s,D2K_JRN_HELLO_SNI,0),"reflector assigned Discord class");
+    transaction_packet(s,3,1,1300);
+    reflector_packet(s,4,1,0,1400);
+    reflector_packet(s,3,1,2,1500);
+    reflector_packet(s,3,1,1,1600);
+    CHECK(!journal_kind(s,D2K_JRN_EXCHANGE,D2K_UDP_PROOF_STUN),"unrelated reflector proof");
+    reflector_packet(s,3,1,0,1700);
+    CHECK(journal_kind(s,D2K_JRN_EXCHANGE,D2K_UDP_PROOF_STUN)==1,"missing reflector proof");
+    d2k_session_free(s);
+
+    for (int mode=0;mode<5;mode++) {
+        s=d2k_session_new(8,64);
+        CHECK(s!=NULL,"reflector rotation session"); if (!s) break;
+        g_server_port=mode==3 ? 3478 : 596;
+        d2k_session_set_udp_reverse_hook(s,mode!=1);
+        for(unsigned id=1;id<=32;id++) {
+            reflector_packet(s,mode==4 ? 1 : id,0,0,1000+id*125);
+            if(mode==2 && id==5) reflector_packet(s,id,1,0,1001+id*125);
+        }
+        /* An unknown port may independently trigger generic RAW silence. */
+        d2k_session_sweep(s,5100000000ull);
+        const d2k_journal *j=d2k_session_journal(s);
+        size_t silent=0;
+        for (size_t i=0;i<d2k_journal_count(j);i++) {
+            const d2k_jrn_entry *e=d2k_journal_at(j,i);
+            if (e->kind==D2K_JRN_SUSPECT && e->code==D2K_SUSPECT_SILENT &&
+                e->d_client_shape==D2K_PLAN_SHAPE_VOICE) {
+                CHECK(e->num==24 && e->d_planned==D2K_PLANNED_NO,"missing reflector metadata");
+                silent++;
+            }
+        }
+        CHECK(silent==(mode==0 || mode==4),"rotating or repeated reflector ICE silence");
+        CHECK(!d2k_session_sweep(s,9000000000ull),"duplicate reflector silence");
+        if (mode==0) {
+            const uint8_t frag[]={'D','2','K','P',0,1,0,7,0,0,0,2,0,2,0,2,17,3,1,12,0,1,1};
+            const uint8_t trial[16]={42};
+            d2k_addr_probe_flow f={0};
+            f.family=4; f.transport=17;
+            memcpy(f.src_ip4,"\xc0\xa8\x01\x43",4);
+            memcpy(f.dst_ip4,server,4);
+            f.src_port_be=htons(41000); f.dst_port_be=htons(g_server_port);
+            p=NULL;
+            CHECK(!d2k_plan_load(frag,sizeof frag,&p,err,sizeof err) &&
+                  !d2k_plantab_set_addr_probe(d2k_session_plans(s),&f,trial,9000000000ull,15000000000ull,p),
+                  "install exact reflector trial");
+            d2k_nat_fn saved=d2k_nat_hook;
+            d2k_nat_hook=confirmed_tuple;
+            CHECK(reflector_packet(s,33,0,0,9100),"late reflector request missed trial");
+            d2k_nat_hook=saved;
+            reflector_packet(s,33,1,0,9200);
+            int proved=0;
+            for(size_t i=0;i<d2k_journal_count(j);i++) {
+                const d2k_jrn_entry *e=d2k_journal_at(j,i);
+                if(e->kind==D2K_JRN_EXCHANGE && e->code==D2K_UDP_PROOF_STUN &&
+                   e->execution_id && !memcmp(e->trial_id,trial,16)) proved++;
+            }
+            CHECK(proved==1,"late reflector exchange lost its trial identity");
+        }
+        d2k_session_free(s);
+    }
+    g_server_port=3478;
+}
+
 static void discord_rotating_transactions(void) {
     const uint16_t ports[] = {19331, 50004, 3478, 19331};
     for (size_t i = 0; i < sizeof ports / sizeof ports[0]; i++) {
@@ -701,6 +796,7 @@ int main(void) {
     stun_suspect_direction();
     live_trial();
     generic_stun();
+    telegram_reflector();
     discord_edge_ports();
     discord_rotating_transactions();
     discord_continuous_ice();

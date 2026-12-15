@@ -1116,8 +1116,23 @@ static void flow_fact(d2k_session *s, d2k_flow *fl, const d2k_key *key, uint64_t
     d2k_journal_add(s->jrn, now_ns, key, D2K_JRN_FLOW, 0, 0, &det, NULL, 0, NULL);
 }
 
-static int is_stun_request(const uint8_t *d, size_t n) {
-    return is_stun_binding(d, n, 0x0001);
+/* TelegramMessenger/tgcalls, tgcalls/v2/ReflectorPort.cpp (SendTo).
+ * Inspect the inner Binding only. Execution always uses the original datagram.
+ * The peer tag prefix is opaque and must not enter the journal. */
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    uint32_t dst, src;
+} stun_view;
+
+static stun_view stun_payload(const uint8_t *d, size_t n, uint16_t port) {
+    const size_t h=D2K_REFLECTOR_HEADER;
+    if (port >= 596 && port <= 599 && n >= h+20 &&
+        rd32(d+h+4) == 0x2112a442 && rd32(d+20) == n-h &&
+        20u + rd16(d+h+2) == n-h && rd32(d+12) && rd32(d+16)) {
+        return (stun_view){d+h, n-h, rd32(d+12), rd32(d+16)};
+    }
+    return (stun_view){d, n, 0, 0};
 }
 
 static int is_stun_response_for(const uint8_t *d, size_t n,
@@ -1158,17 +1173,20 @@ static int is_stun_error_for(const uint8_t *d,size_t n,const uint8_t txid[12]) {
     return 0;
 }
 
-static d2k_stun_request_slot *stun_observe_request(d2k_flow *fl, const uint8_t *txid,
+static d2k_stun_request_slot *stun_observe_request(d2k_flow *fl, stun_view view,
                                               uint64_t now_ns, int *fresh) {
     d2k_stun_request_slot *slot=NULL;
     *fresh=0;
+    if (!is_stun_binding(view.data,view.len,0x0001)) return NULL;
+    const uint8_t *txid=view.data+8;
     if (!fl->stun_requests) {
         fl->stun_requests = fl->storage->udp.stun;
         memset(fl->stun_requests, 0, sizeof fl->storage->udp.stun);
     }
     for (size_t i=0;i<D2K_STUN_REQUEST_SLOTS;i++) {
         d2k_stun_request_slot *r=&fl->stun_requests[i];
-        if (r->valid && !memcmp(r->txid,txid,12)) {
+        if (r->valid && r->reflector_dst==view.dst && r->reflector_src==view.src &&
+            !memcmp(r->txid,txid,12)) {
             r->repeated=1;
             return r;
         }
@@ -1179,6 +1197,7 @@ static d2k_stun_request_slot *stun_observe_request(d2k_flow *fl, const uint8_t *
     }
     memset(slot,0,sizeof *slot);
     slot->valid=1;slot->started_ns=now_ns;memcpy(slot->txid,txid,12);
+    slot->reflector_dst=view.dst; slot->reflector_src=view.src;
     *fresh=1;
     return slot;
 }
@@ -1864,11 +1883,13 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
                                 &fl->voice_request_context);
             }
             if (!fl->controller_probe && fl->stun_requests) {
+                stun_view reply=stun_payload(pkt+payload_off,payload_len,rd16(u));
                 for(size_t i=0;i<D2K_STUN_REQUEST_SLOTS;i++) {
                     d2k_stun_request_slot *r=&fl->stun_requests[i];
-                    if(!r->valid || r->answered)continue;
-                    int success=is_stun_response_for(pkt+payload_off,payload_len,r->txid);
-                    if(!success && !is_stun_error_for(pkt+payload_off,payload_len,r->txid))continue;
+                    if(!r->valid || r->answered || r->reflector_dst!=reply.src ||
+                       r->reflector_src!=reply.dst)continue;
+                    int success=is_stun_response_for(reply.data,reply.len,r->txid);
+                    if(!success && !is_stun_error_for(reply.data,reply.len,r->txid))continue;
                     r->answered=1;
                     /* Сервер ответил на НАШ запрос — эпизод молчания окончен.
                        Флаги потока снимаются, чтобы следующее молчание того же
@@ -1985,9 +2006,8 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     /* Observe each STUN transaction before the handshake/plan fast path.
        Later requests sent without execution must remain unbound. */
     int new_stun_request=0;
-    d2k_stun_request_slot *stun_request=NULL;
-    if(is_stun_request(pkt+payload_off,payload_len))
-        stun_request=stun_observe_request(fl,pkt+payload_off+8,now_ns,&new_stun_request);
+    stun_view request=stun_payload(pkt+payload_off,payload_len,rd16(u+2));
+    d2k_stun_request_slot *stun_request=stun_observe_request(fl,request,now_ns,&new_stun_request);
 
     /* ПОВРЕЖДЕНИЕ — ДО РАННЕГО ВЫХОДА по уже разобранному приветствию.
        Поток портится ПОСЛЕ применения плана, то есть saw_hello к этому
@@ -2036,7 +2056,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
        различаются только имя и форма: у QUIC имя из Initial, у голоса —
        ярлык класса (D2K_VOICE_CLASS в d2k_plans.h про то, почему не домен и
        не адрес). */
-    int stun_voice = is_stun_request(pkt + payload_off, payload_len);
+    int stun_voice = stun_request != NULL;
     int voice = discord_voice || stun_voice;
     /* КЛАСС ГОЛОСА ДИСКОРДА — только то, что про Дискорд и доказано: IP
        Discovery (строгая сигнатура) или STUN на медиапорт Дискорда. Прочий
@@ -2059,8 +2079,10 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     }
     if (stun_voice) {
         fl->stun_txid_valid = 1;
-        if (discord_class && new_stun_request && fl->discord_bindings < 3 &&
-            ++fl->discord_bindings == 3) fl->discord_third_ns = now_ns;
+        if ((discord_class || request.src) && new_stun_request && fl->ice_bindings < 3) {
+            fl->ice_envelope=request.src ? D2K_REFLECTOR_HEADER : 0;
+            if (++fl->ice_bindings == 3) fl->ice_third_ns = now_ns;
+        }
     }
     if (!voice && !d2k_quic_is_initial(pkt + payload_off, payload_len)) {
         /* UDP БЕЗ РАСПОЗНАННОГО ПРОТОКОЛА (этап 16): опыт на ПРОДОЛЖЕНИИ
@@ -4185,10 +4207,9 @@ int d2k_session_udp_continue(d2k_session *s, uint64_t now_ns, const d2k_key *key
        — иначе ответ STUN/голоса нечем будет доказать. Прочий STUN контекст не
        трогаем. */
     int new_stun_request = 0;
-    d2k_stun_request_slot *stun_request = NULL;
-    if (is_stun_request(datagram + payload_off, payload_len)) {
-        stun_request = stun_observe_request(fl, datagram + payload_off + 8,
-                                            now_ns, &new_stun_request);
+    stun_view request=stun_payload(datagram+payload_off,payload_len,rd16(u+2));
+    d2k_stun_request_slot *stun_request=stun_observe_request(fl,request,now_ns,&new_stun_request);
+    if (stun_request) {
         new_stun_request = 1;   /* это исполнение связывает наблюдённый запрос */
     }
     int first_voice_request = is_discord_ip_discovery(datagram + payload_off, payload_len);
@@ -4891,17 +4912,19 @@ static void sweep_udp_one(void *ctx, d2k_flow *f) {
                 (f->init_low ? D2K_CLIENT_SIDE_LOW : D2K_CLIENT_SIDE_HIGH) : 0;
             f->silence_told=1;f->suspected=1;c->told++;c->s->suspects++;
             d2k_journal_add_suspect_request(c->s->jrn,c->now_ns,&f->key,
-                                           D2K_SUSPECT_SILENT,&detail,&r->context);
+                                           D2K_SUSPECT_SILENT,r->reflector_src ? D2K_REFLECTOR_HEADER : 0,
+                                           &detail,&r->context);
             return;
         }
         /* ICE can replace all eight IDs before the first timeout. This
            signal concerns the silent flow only, never an evicted request. */
-        if (f->discord_bindings == 3 && f->saw_hello && f->client_shape == D2K_PLAN_SHAPE_VOICE &&
-            !f->rev_pkts && !(f->ct_known && f->ct_reply) && c->now_ns >= f->discord_third_ns &&
-            c->now_ns - f->discord_third_ns >= silence_deadline(f)) {
+        if (f->ice_bindings == 3 && f->client_shape == D2K_PLAN_SHAPE_VOICE &&
+            !f->rev_pkts && !(f->ct_known && f->ct_reply) && c->now_ns >= f->ice_third_ns &&
+            c->now_ns - f->ice_third_ns >= silence_deadline(f)) {
             f->silence_told=1;
             c->told++;
-            suspect(c->s,c->now_ns,&f->key,f,D2K_SUSPECT_SILENT,NULL);
+            suspect_num(c->s,c->now_ns,&f->key,f,D2K_SUSPECT_SILENT,NULL,
+                        f->ice_envelope);
         }
         return;
     }
