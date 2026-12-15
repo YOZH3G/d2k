@@ -1,0 +1,496 @@
+diff --git a/core/sched.c b/core/sched.c
+index afe4000..0c72b7e 100644
+--- a/core/sched.c
++++ b/core/sched.c
+@@ -855,6 +855,7 @@ typedef struct {
+        от имени не зависит. Выдумывать имя запрещено (D2K_SPEC). */
+     int         by_addr;
+     int         stun_target;
++    unsigned    tg_alt; /* one alternate per failed Telegram endpoint */
+     int         stun_reflector;
+     /* ПОТОК БЕЗ РАСПОЗНАННОГО ПРОТОКОЛА (этап 12): опыт — собственный план
+        этого адреса на ПОВТОРЕ первого сегмента клиента (точная пробная запись
+@@ -1574,6 +1575,9 @@ typedef struct {
+     int        quic_handshake_stall;
+     int        quic_handshake_retry;
+     int        quic_had_snapshot;
++    uint8_t    tg_client[16];
++    uint16_t   tg_client_port_be;
++    uint8_t    tg_next;
+     d2k_flowkey quic_stalled_flow;
+     /* АДРЕС ПОСЛЕДНЕГО ОПЫТА И ПОКОЛЕНИЕ ЗНАНИЯ (24.10.2026).
+        Нужны проверке плана, появившегося в каталоге ПОСЛЕ того, как цель уже
+@@ -3385,6 +3389,16 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
+         c->family = t->family;
+         c->used = 1;
+     }
++    /* The cooldown key already binds server, port, transport and family.
++       Keep the LAN identity only while one alternate remains eligible. */
++    c->tg_next = 0;
++    if (kind == 2 && t->state == T_STUN_CLIENT && t->stun_reflector &&
++        !t->tg_alt && !t->stun_refused && !t->stun_client_reply_id &&
++        t->trial_installed && t->addr_probe_identity_valid && t->n_plans) {
++        memcpy(c->tg_client, t->addr_probe_src_ip, sizeof c->tg_client);
++        c->tg_client_port_be = t->addr_probe_src_port_be;
++        c->tg_next = strstr(t->plans[0], "\nipfrag 2\n") ? 1 : 2;
++    }
+     /* Адрес — всегда последнего опыта: цель могла переехать. */
+     snprintf(c->ip, sizeof c->ip, "%s", t->ip);
+     c->port = t->port;
+@@ -10645,7 +10659,7 @@ static int stun_candidate_start(d2k_sched *s, task *t, int64_t now_ms) {
+     if (inet_pton(af, t->ip, target) != 1) return 0;
+     const d2k_cat_binding *best = NULL;
+     const d2k_cat_plan *chosen = NULL;
+-    for (size_t i = 0; !t->stun_own_attempted && s->cat && i < s->cat->n_boxes; i++) {
++    for (size_t i = 0; !t->tg_alt && !t->stun_own_attempted && s->cat && i < s->cat->n_boxes; i++) {
+         const d2k_cat_box *box = &s->cat->boxes[i];
+         for (size_t j = 0; j < box->n_binds; j++) {
+             const d2k_cat_binding *b = &box->binds[j];
+@@ -10673,7 +10687,7 @@ static int stun_candidate_start(d2k_sched *s, task *t, int64_t now_ms) {
+            its payload boundary (UDP header length 8), preserving all STUN
+            bytes for endpoint reassembly. ipfrag 1 is that nonoverlapping,
+            forward operation, not a candidate list or a censorship verdict. */
+-        snprintf(generated,sizeof generated,"d2k-plan 1 7\nid 00000000000000000000000000000000\nproto udp voice\nipfrag 1\norder forward\n");
++        snprintf(generated,sizeof generated,"d2k-plan 1 7\nid 00000000000000000000000000000000\nproto udp voice\nipfrag %u\norder forward\n", t->tg_alt ? t->tg_alt : 1u);
+     }
+     const char *proposal=chosen?chosen->text:generated;
+     /* A plain Binding from the router cannot represent a tagged reflector
+@@ -10734,9 +10748,10 @@ static int stun_client_start(d2k_sched *s, task *t, int64_t now_ms) {
+     memcpy(t->addr_probe_src_ip,low ? f->b_ip : f->a_ip,16);
+     t->addr_probe_dst_port_be=htons(t->port);
+     t->addr_probe_src_port_be=htons(low ? f->b_port : f->a_port);
++    const unsigned lease_ms=t->stun_reflector==D2K_REFLECTOR_HELLO ? 12000u : D2K_ADDR_PROBE_LEASE_MAX_MS;
+     if (d2k_link_set_addr_probe_family(s->link_fd,t->addr_probe_src_ip,
+             t->addr_probe_src_port_be,t->addr_probe_dst_ip,t->addr_probe_dst_port_be,
+-            17,t->family,t->addr_probe_trial_id,D2K_ADDR_PROBE_LEASE_MAX_MS,
++            17,t->family,t->addr_probe_trial_id,lease_ms,
+             hex,err,sizeof err)) return 0;
+     t->addr_probe_identity_valid=t->trial_installed=1;
+     t->trial_acked=t->stun_refused=0;
+@@ -10744,9 +10759,12 @@ static int stun_client_start(d2k_sched *s, task *t, int64_t now_ms) {
+     memset(&t->stun_binding,0,sizeof t->stun_binding);
+     memset(&t->voice_execution_binding,0,sizeof t->voice_execution_binding);
+     t->state=T_STUN_CLIENT;
+-    t->stun_until_ms=now_ms+D2K_ADDR_PROBE_LEASE_MAX_MS;
++    if (t->tg_alt)
++        say(s,"Telegram UDP [%s]:%u: смена порта клиента, повторный опыт ipfrag %u",t->ip,t->port,t->tg_alt);
++    t->stun_until_ms=now_ms+lease_ms;
+     say(s,"STUN к [%s]:%u: жду повторный запрос клиента и ответ в том же потоке (%s)",
+-        t->ip,t->port,t->stun_reflector ? "Telegram reflector" : "прямой STUN");
++        t->ip,t->port,t->stun_reflector==D2K_REFLECTOR_HELLO ? "Telegram hello" :
++        t->stun_reflector ? "Telegram reflector" : "прямой STUN");
+     return 1;
+ }
+ 
+@@ -10785,6 +10803,7 @@ static void stun_candidate_done(d2k_sched *s, task *t, int64_t now_ms, int succe
+     snprintf(t->res.reason, sizeof t->res.reason, "%s", reason);
+     say(s, "STUN к [%s]:%u: %s; работа исходного приложения не подтверждена", t->ip, t->port, reason);
+     search_report(s, t, now_ms, success ? "candidate-binding" : "inconclusive",
++        t->tg_alt ? (t->tg_alt==2 ? "tg-retry-2" : "tg-retry-1") :
+         t->stun_fragment_attempted?"measured-fragment":"own-service", reason);
+     cooldown_record(s, t, 2);
+     task_done(s, t); /* joins first, then retires only its exact trial */
+@@ -12312,6 +12331,20 @@ static int name_hard_excluded(const char *name) {
+ }
+ 
+ 
++/* The server address and port were matched by the task/cooldown key.
++   Control traffic, ordinary STUN and another LAN client cannot spend this retry. */
++static int tg_port_changed(const d2k_ev *e,const uint8_t *client,uint16_t old_be) {
++    if(e->transport!=17 || (e->family!=4 && e->family!=6) ||
++       e->client_shape!=D2K_LINK_SHAPE_VOICE || e->code!=D2K_SUSPECT_SILENT ||
++       (e->num!=D2K_REFLECTOR_HELLO && e->num!=D2K_REFLECTOR_HEADER) ||
++       e->planned!=D2K_LINK_PLANNED_NO || !old_be ||
++       (e->client_side!=D2K_CLIENT_SIDE_LOW && e->client_side!=D2K_CLIENT_SIDE_HIGH))return 0;
++    int lo=e->client_side==D2K_CLIENT_SIDE_LOW;
++    uint16_t port=lo?e->low_port:e->high_port;
++    return port && htons(port)!=old_be &&
++        !memcmp(client,lo?e->low_ip:e->high_ip,e->family==6?16:4);
++}
++
+ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int noname) {
+     /* Имя копируется СРАЗУ, а не держится указателем в кольцо имён: и потому
+        что кольцо переживает вытеснение (следующее приветствие может занять
+@@ -12488,7 +12521,13 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int
+             return 0;
+         }
+     }
+-    if (cooldown_blocks(s, name, ev->transport, ev->family, ev->code, ev, &cooldown_left_ms)) {
++    unsigned tg_alt=0;
++    target_cooldown *tg_rest=stun_target ? cooldown_find(s,name,ev->transport,ev->family) : NULL;
++    if(tg_rest && tg_rest->tg_next && tg_rest->exhausted && !tg_rest->challenge &&
++       s->now_ms<tg_rest->until_ms &&
++       tg_port_changed(ev,tg_rest->tg_client,tg_rest->tg_client_port_be))
++        tg_alt=tg_rest->tg_next;
++    if (!tg_alt && cooldown_blocks(s, name, ev->transport, ev->family, ev->code, ev, &cooldown_left_ms)) {
+         controller_rst_log(s, ev, 0, "cooldown", -1);
+         target_cooldown *cool = cooldown_find(s, name, ev->transport, ev->family);
+         const char *reason = cool && cool->denied ? "юридического отказа сервиса" :
+@@ -12514,6 +12553,18 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int
+         return 0;
+     }
+     task *t = task_of(s, name, ev->transport, ev->family);
++    /* Rotation may precede the old lease timeout. Retire only that exact
++       trial and let the normal admission path allocate new execution IDs. */
++    if(t && stun_target && t->state==T_STUN_CLIENT && t->stun_reflector &&
++       !t->tg_alt && !t->stun_refused && !t->stun_client_reply_id &&
++       t->trial_installed && t->addr_probe_identity_valid && t->n_plans &&
++       tg_port_changed(ev,t->addr_probe_src_ip,t->addr_probe_src_port_be)) {
++        stun_candidate_done(s,t,s->now_ms,0,"сменился порт клиента Telegram до завершения опыта");
++        t=NULL;
++        tg_rest=cooldown_find(s,name,ev->transport,ev->family);
++        if(!tg_rest || !tg_rest->tg_next)return 0;
++        tg_alt=tg_rest->tg_next;
++    }
+     int ordinary_tcp_rst = ev->transport == 6 && ev->code == D2K_SUSPECT_RST;
+     const int late_app_rst = is_late_volume_suspicion(ev->code);
+     if (t && t->state == T_VOICE_TRIAL && voice_trial_owned(t) &&
+@@ -12770,9 +12821,15 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int
+     t->transport = ev->transport;
+     t->family = ev->family ? ev->family : 4;
+     t->by_addr = by_addr;
++    if(tg_alt) {
++        t->tg_alt=tg_alt;
++        tg_rest->tg_next=0;
++    }
+     t->stun_target = stun_target;
+     t->stun_reflector = stun_target && ev->transport==17 &&
+-        ev->code==D2K_SUSPECT_SILENT && ev->num==D2K_REFLECTOR_HEADER;
++        ev->code==D2K_SUSPECT_SILENT &&
++        (ev->num==D2K_REFLECTOR_HEADER || ev->num==D2K_REFLECTOR_HELLO)
++        ? (int)ev->num : 0;
+     t->trigger_code = ev->code;
+     t->trigger_planned = ev->planned;
+     t->trigger_executed_plan[0] = 0;
+diff --git a/core/test_stun_candidate.c b/core/test_stun_candidate.c
+index 0aa06fe..4842f0f 100644
+--- a/core/test_stun_candidate.c
++++ b/core/test_stun_candidate.c
+@@ -235,14 +235,14 @@ static void client_confirmation(int family,int mode){
+     }
+     d2k_sched_free(s);d2k_catalog_free(&c);close(sv[0]);close(sv[1]);
+ }
+-static void reflector_trial(int family) {
++static void reflector_trial(int family, unsigned kind) {
+     int sv[2];
+     if(socketpair(AF_UNIX,SOCK_STREAM,0,sv)){fails++;return;}
+     d2k_catalog c={0};
+     d2k_sched *s=d2k_sched_new(&c,sv[0],0x2e);
+     if(!s){fails++;close(sv[0]);close(sv[1]);return;}
+     d2k_ev e={0};
+-    e.kind=D2K_EV_SUSPECT;e.code=D2K_SUSPECT_SILENT;e.num=24;
++    e.kind=D2K_EV_SUSPECT;e.code=D2K_SUSPECT_SILENT;e.num=kind;
+     e.client_side=D2K_CLIENT_SIDE_LOW;e.client_shape=D2K_LINK_SHAPE_VOICE;
+     e.planned=D2K_LINK_PLANNED_NO;e.family=family;e.transport=17;
+     e.low_port=49001;e.high_port=599;
+@@ -260,12 +260,70 @@ static void reflector_trial(int family) {
+     }
+     d2k_sched_free(s);d2k_catalog_free(&c);close(sv[0]);close(sv[1]);
+ }
++static void telegram_port_change(int family,int active,int high,unsigned kind) {
++    int sv[2];
++    if(socketpair(AF_UNIX,SOCK_STREAM,0,sv)){fails++;return;}
++    d2k_catalog c={0};
++    d2k_sched *s=d2k_sched_new(&c,sv[0],0x2e);
++    if(!s){fails++;close(sv[0]);close(sv[1]);return;}
++    d2k_ev e={0};
++    e.kind=D2K_EV_SUSPECT;e.code=D2K_SUSPECT_SILENT;e.num=kind;
++    e.client_side=high?D2K_CLIENT_SIDE_HIGH:D2K_CLIENT_SIDE_LOW;
++    e.client_shape=D2K_LINK_SHAPE_VOICE;
++    e.planned=D2K_LINK_PLANNED_NO;e.family=family;e.transport=17;
++    e.low_port=high?599:49001;e.high_port=high?49001:599;
++    inet_pton(family==6?AF_INET6:AF_INET,family==6?"2001:db8::1":"192.0.2.1",e.low_ip);
++    inet_pton(family==6?AF_INET6:AF_INET,family==6?"2001:db8::2":"198.51.100.2",e.high_ip);
++    d2k_sched_tick(s,100);
++    d2k_sched_event(s,&e);
++    task *t=test_task_at(s,0);
++    CHECK(t->state==T_STUN_CLIENT && strstr(t->plans[0],"ipfrag 1"),"first Telegram plan");
++    uint8_t prev[16];memcpy(prev,t->addr_probe_trial_id,16);
++    if(!active)d2k_sched_tick(s,t->stun_until_ms+1);
++    d2k_sched_event(s,&e);
++    CHECK(active?!memcmp(t->addr_probe_trial_id,prev,16):t->state==T_FREE,"same port repeated");
++    if(high)e.high_port++;else e.low_port++;
++    d2k_ev other=e; (high?other.high_ip:other.low_ip)[family==4?3:15]^=16;
++    d2k_sched_event(s,&other);
++    other=e; other.num=0; d2k_sched_event(s,&other);
++    other=e; other.planned=D2K_LINK_PLANNED_YES; d2k_sched_event(s,&other);
++    CHECK(active?!memcmp(t->addr_probe_trial_id,prev,16):t->state==T_FREE,"unrelated flow stole retry");
++    d2k_sched_event(s,&e);
++    /* Two events in a single controller tick may be paced normally. */
++    if(t->state==T_QUEUED)d2k_sched_tick(s,s->now_ms+1000);
++    CHECK(t->state==T_STUN_CLIENT && t->addr_probe_src_port_be==htons(49002) &&
++          t->addr_probe_dst_port_be==htons(599) && memcmp(prev,t->addr_probe_trial_id,16) &&
++          strstr(t->plans[0],"ipfrag 2"),"new port needs another Telegram plan without ten-minute wait");
++    if(t->state==T_STUN_CLIENT) {
++        d2k_ev late={0};late.kind=D2K_EV_ACK;late.code=D2K_CMD_SET_ADDR_PROBE;late.num=0x100;
++        memcpy(late.trial_id,prev,16);d2k_sched_event(s,&late);
++        CHECK(!t->trial_acked,"old ACK credited to new port");
++        if(high)e.high_port++;else e.low_port++;
++        d2k_sched_event(s,&e);
++        CHECK(t->addr_probe_src_port_be==htons(49002),"unbounded retries during active trial");
++        d2k_sched_tick(s,t->stun_until_ms+1);d2k_sched_event(s,&e);
++        CHECK(t->state==T_FREE && !c.revision,"unbounded retry or false success after timeout");
++        d2k_sched_tick(s,s->now_ms+SCHED_INCOMPLETE_BACKOFF_MS+1);d2k_sched_event(s,&e);
++        CHECK(t->state==T_STUN_CLIENT && strstr(t->plans[0],"ipfrag 1"),"normal cycle after cooldown");
++    }
++    d2k_sched_free(s);d2k_catalog_free(&c);close(sv[0]);close(sv[1]);
++}
+ int main(void){
+     d2k_mark_fn saved=d2k_mark_hook;d2k_mark_hook=mark_ok;
+     for(int family=4;family<=6;family+=2)for(int mode=0;mode<13;mode++)run(family,mode);
+     d2k_sched_stun_run_fn saved_run=d2k_sched_stun_run_hook;
+     d2k_sched_stun_run_hook=run_probe;
+-    reflector_trial(4);reflector_trial(6);
++    /* Our model advances minutes in microseconds. A live /proc/stat delta
++       would make these admission tests depend on unrelated machine load. */
++    d2k_sched_cpu_fn saved_cpu=d2k_sched_cpu_hook;
++    d2k_sched_cpu_hook=NULL;
++    for(int f=4;f<=6;f+=2)for(int a=0;a<2;a++)for(int h=0;h<2;h++){
++        telegram_port_change(f,a,h,24);
++        telegram_port_change(f,a,h,40);
++    }
++    d2k_sched_cpu_hook=saved_cpu;
++    reflector_trial(4,24);reflector_trial(6,24);
++    reflector_trial(4,40);reflector_trial(6,40);
+     for(int family=4;family<=6;family+=2)for(int mode=0;mode<21;mode++)experiment(family,mode);
+     for(int mode=0;mode<3;mode++)measured_followup(mode);
+     for(int family=4;family<=6;family+=2)
+diff --git a/datapath/include/d2k_journal.h b/datapath/include/d2k_journal.h
+index 02771bc..07923bc 100644
+--- a/datapath/include/d2k_journal.h
++++ b/datapath/include/d2k_journal.h
+@@ -45,8 +45,9 @@
+ #define D2K_SUSPECT_RST      1  /* сброс в ответ на приветствие */
+ #define D2K_SUSPECT_REPEAT   2  /* приветствие повторено */
+ #define D2K_SUSPECT_SILENT   3  /* ответа на приветствие не было */
+-/* SILENT, UDP voice only: num is the observed outer header length. */
++/* SILENT, UDP voice only: num is the outer header length or the complete registration size. */
+ #define D2K_REFLECTOR_HEADER 24u
++#define D2K_REFLECTOR_HELLO 40u
+ #define D2K_SUSPECT_RST_CUT  4  /* чужой сброс снят защитой */
+ #define D2K_SUSPECT_RST_AFTER_APP 5 /* RST после TLS app-data в любом направлении; измерить RX */
+ #define D2K_SUSPECT_FIN_RETRY 6 /* повтор FIN клиента без ответа после ответа сервера
+diff --git a/datapath/include/d2k_track.h b/datapath/include/d2k_track.h
+index 238c97e..da05323 100644
+--- a/datapath/include/d2k_track.h
++++ b/datapath/include/d2k_track.h
+@@ -347,6 +347,9 @@ struct d2k_flow {
+      * Only the bounded request slots can attribute a response to an execution. */
+     uint8_t  ice_bindings;
+     uint8_t  ice_envelope;
++    uint8_t  reflector_hellos;
++    uint8_t  tg_registered;
++    uint8_t  tg_prefix[12]; /* transient, never serialized */
+     uint64_t ice_third_ns;
+     uint8_t  stun_txid_valid;
+     uint8_t  stun_proof_told;
+diff --git a/datapath/session.c b/datapath/session.c
+index a577722..bad9c7d 100644
+--- a/datapath/session.c
++++ b/datapath/session.c
+@@ -1125,6 +1125,16 @@ typedef struct {
+     uint32_t dst, src;
+ } stun_view;
+ 
++/* TelegramMessenger/tgcalls v2/ReflectorPort.cpp, SendReflectorHello.
++ * The client registers BEFORE encapsulated ICE is possible. Do not copy
++ * the opaque tag, attribute a ping to STUN, or count it as proof. */
++static int reflector_hello(const uint8_t *p, size_t n, uint16_t port) {
++    return port >= 596 && port <= 599 && n == D2K_REFLECTOR_HELLO &&
++        rd32(p+16)==UINT32_MAX && rd32(p+20)==UINT32_MAX &&
++        rd32(p+24)==UINT32_MAX && rd32(p+28)==0xfeffffffu &&
++        rd32(p+32)==0 && rd32(p+36)==123;
++}
++
+ static stun_view stun_payload(const uint8_t *d, size_t n, uint16_t port) {
+     const size_t h=D2K_REFLECTOR_HEADER;
+     if (port >= 596 && port <= 599 && n >= h+20 &&
+@@ -1861,6 +1871,13 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
+            ни при каких обстоятельствах (лаборатория lab-quic.sh 13.09.2026:
+            приветствий 4, подозрений 0). */
+         fl->rev_pkts++;
++        /* ReflectorPort::HandleIncomingPacket: source endpoint comes from
++           this reverse flow. Matching the prefix proves readiness only. */
++        if (fl->reflector_hellos && !fl->tg_registered && payload_len>=16 &&
++            !memcmp(fl->tg_prefix,pkt+payload_off,12)) {
++            fl->tg_registered=1;
++            fprintf(stderr,"d2kd: Telegram UDP matching relay reply port=%u\n",(unsigned)rd16(u));
++        }
+         s->rev_seen[shape_slot(17, fl->key.family)] = 1;
+         /* saw_initial — тот же поток, только имя не прочиталось (d2k_track.h).
+            Ответ по нему тоже наблюдаем: иначе обратный трафик выглядел бы
+@@ -2036,7 +2053,8 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
+        Окно поиска по-прежнему держит цену: попыток не больше
+        D2K_HELLO_WINDOW на поток. */
+     int discord_voice = is_discord_ip_discovery(pkt + payload_off, payload_len);
+-    if (!discord_voice && !stun_request && ((fl->saw_hello && fl->plan_done && !fl->udp_replan) ||
++    int tg_hello = !fl->controller_probe && reflector_hello(pkt+payload_off,payload_len,rd16(u+2));
++    if (!tg_hello && !discord_voice && !stun_request && ((fl->saw_hello && fl->plan_done && !fl->udp_replan) ||
+         fl->fwd_pkts > D2K_HELLO_WINDOW)) {
+         /* Поздняя доставка (этап 17): точная проба этого потока открывает
+            окно заново — ровно для него. */
+@@ -2057,7 +2075,15 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
+        ярлык класса (D2K_VOICE_CLASS в d2k_plans.h про то, почему не домен и
+        не адрес). */
+     int stun_voice = stun_request != NULL;
+-    int voice = discord_voice || stun_voice;
++    int voice = discord_voice || stun_voice || tg_hello;
++    if (tg_hello) {
++        if (!fl->reflector_hellos || memcmp(fl->tg_prefix,pkt+payload_off,12)) {
++            memcpy(fl->tg_prefix,pkt+payload_off,12);
++            fl->tg_registered=0;
++            fl->reflector_hellos=0;
++        }
++        if (fl->reflector_hellos<3) ++fl->reflector_hellos;
++    }
+     /* КЛАСС ГОЛОСА ДИСКОРДА — только то, что про Дискорд и доказано: IP
+        Discovery (строгая сигнатура) или STUN на медиапорт Дискорда. Прочий
+        STUN (3478 к любому адресу, TURN, WebRTC других приложений) — не голос
+@@ -2377,6 +2403,14 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
+     } else {
+         use = d2k_plantab_find_voice_probe(s->plans, &probe_flow, now_ns, trial_id, discord_class);
+     }
++    /* Plain Binding and Telegram relay registration can share a socket.
++       Keep the Binding observable but outside the relay experiment. A
++       successful mapping must not confirm a plan for encapsulated ICE. */
++    if (use && stun_request && !request.src && !fl->controller_probe &&
++        (fl->reflector_hellos || fl->ice_envelope==D2K_REFLECTOR_HEADER)) {
++        out->skipped = "direct Binding outside Telegram relay trial";
++        return;
++    }
+     if (!use) { memset(trial_id, 0, sizeof trial_id); }
+     size_t misses_before = d2k_plantab_shape_misses(s->plans);
+     if (!use) { use = d2k_plantab_find_target_endpoint(s->plans,
+@@ -2424,7 +2458,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
+         int changed=(stun_request || discord_voice) &&
+             d2k_plantab_binding(s->plans,use,&selected) &&
+             !d2k_binding_equal(&selected,&fl->execution_binding);
+-        if(!first_voice_request && !new_stun_request && !changed) {
++        if(!tg_hello && !first_voice_request && !new_stun_request && !changed) {
+             out->skipped = "план уже применён к этому потоку";
+             return;
+         }
+@@ -4898,11 +4932,25 @@ static void sweep_udp_one(void *ctx, d2k_flow *f) {
+         f->quic_deny) {
+         return;
+     }
++    /* A plain Binding and the registration share the UDP tuple. Give
++       registration precedence over the standalone Binding timeout. */
++    if (f->reflector_hellos >= 3 && !f->controller_probe &&
++        f->client_shape == D2K_PLAN_SHAPE_VOICE && !f->rev_pkts &&
++        !(f->ct_known && f->ct_reply) &&
++        (c->s->rev_seen[shape_slot(17,f->key.family)] || c->s->udp_reverse_hook) &&
++        c->now_ns >= f->first_ns && c->now_ns-f->first_ns >= silence_deadline(f)) {
++        f->silence_told=1;
++        c->told++;
++        suspect_num(c->s,c->now_ns,&f->key,f,D2K_SUSPECT_SILENT,NULL,D2K_REFLECTOR_HELLO);
++        return;
++    }
++    if (f->tg_registered && !f->ice_envelope) return;
+     if(f->stun_txid_valid) {
+         if(!f->stun_requests || f->controller_probe ||
+            (!c->s->rev_seen[shape_slot(17,f->key.family)] && !c->s->udp_reverse_hook))return;
+         for(size_t i=0;i<D2K_STUN_REQUEST_SLOTS;i++) {
+             const d2k_stun_request_slot *r=&f->stun_requests[i];
++            if(f->tg_registered && !r->reflector_src)continue;
+             if(!r->valid || r->answered || r->told || !r->repeated || c->now_ns<r->started_ns ||
+                c->now_ns-r->started_ns<silence_deadline(f))continue;
+             d2k_jrn_detail detail={0};
+diff --git a/datapath/test_stun_session.c b/datapath/test_stun_session.c
+index f06d537..f3e5aff 100644
+--- a/datapath/test_stun_session.c
++++ b/datapath/test_stun_session.c
+@@ -552,6 +552,62 @@ static int reflector_packet(d2k_session *s, unsigned id, int reply, int malforme
+     return result.applied;
+ }
+ 
++static int registration_packet(d2k_session *s, int bad, uint64_t ms) {
++    uint8_t frame[40]={1},pkt[96],out[1024];
++    d2k_result result;
++    memset(frame+16,255,16); frame[28]=254; frame[39]=bad ? 122 : 123;
++    size_t n=udp_packet(pkt,0,41000,frame,sizeof frame);
++    d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
++    d2k_session_packet(s,pkt,n,ms*1000000ull,out,sizeof out,&result);
++    return result.applied;
++}
++
++static void tg_reply_scope(void) {
++    g_server_port=599;
++    for(int valid=0;valid<=1;valid++) {
++        d2k_session *s=d2k_session_new(8,64);
++        CHECK(s!=NULL,"relay reply session"); if(!s)return;
++        d2k_session_set_udp_reverse_hook(s,1);
++        transaction_packet(s,1,0,1000);
++        registration_packet(s,0,1050);
++        transaction_packet(s,1,0,1250);
++        uint8_t reply[16]={1},pkt[96],out[1024];
++        reply[11]=valid?0:1;reply[15]=42;
++        d2k_result result;
++        size_t n=udp_packet(pkt,1,41000,reply,sizeof reply);
++        d2k_session_set_hook(s,D2K_HOOK_FORWARD);
++        d2k_session_packet(s,pkt,n,1500000000ull,out,sizeof out,&result);
++        d2k_session_sweep(s,4000000000ull);
++        CHECK(journal_kind(s,D2K_JRN_SUSPECT,D2K_SUSPECT_SILENT)==(size_t)!valid,
++              "only the matching relay reply makes plain Binding timeout irrelevant");
++        CHECK(!journal_kind(s,D2K_JRN_EXCHANGE,D2K_UDP_PROOF_STUN),"registration is not ICE proof");
++        d2k_session_free(s);
++    }
++}
++
++static void telegram_registration(void) {
++    for(int mode=0;mode<5;mode++) {
++        d2k_session *s=d2k_session_new(8,64);
++        CHECK(s!=NULL,"registration session"); if(!s) return;
++        g_server_port=mode==2 ? 3478 : 597;
++        d2k_session_set_udp_reverse_hook(s,mode!=3);
++        for(unsigned i=0;i<4;i++) {
++            transaction_packet(s,1,0,1000+i*500);
++            registration_packet(s,mode==1,1050+i*500);
++        }
++        if(mode==4)transaction_packet(s,1,1,2700);
++        d2k_session_sweep(s,3500000000ull);
++        const d2k_journal *j=d2k_session_journal(s);
++        int seen=0;
++        for(size_t i=0;i<d2k_journal_count(j);i++) {
++            const d2k_jrn_entry *e=d2k_journal_at(j,i);
++            if(e->kind==D2K_JRN_SUSPECT && e->num==40 && e->d_client_shape==D2K_PLAN_SHAPE_VOICE)seen++;
++        }
++        CHECK(seen==(mode==0),"registration must precede ordinary STUN only for silent Telegram");
++        d2k_session_free(s);
++    }
++}
++
+ static void telegram_reflector(void) {
+     g_server_port=599;
+     d2k_session *s=d2k_session_new(8,64);
+@@ -612,6 +668,21 @@ static void telegram_reflector(void) {
+                   "install exact reflector trial");
+             d2k_nat_fn saved=d2k_nat_hook;
+             d2k_nat_hook=confirmed_tuple;
++            CHECK(registration_packet(s,0,9050),"late registration missed exact trial");
++            CHECK(!journal_kind(s,D2K_JRN_EXCHANGE,D2K_UDP_PROOF_STUN),"registration is not proof");
++            /* The same client port also sends ordinary address discovery.
++               Its success must never validate a temporary relay trial. */
++            transaction_packet(s,77,0,9060);
++            transaction_packet(s,77,1,9070);
++            int bare=0;
++            for(size_t k=0;k<d2k_journal_count(j);k++){
++                const d2k_jrn_entry *e=d2k_journal_at(j,k);
++                if(e->kind!=D2K_JRN_EXCHANGE || e->code!=D2K_UDP_PROOF_STUN)continue;
++                CHECK(!e->execution_id && memcmp(e->trial_id,trial,16),
++                      "plain Binding credited to Telegram reflector trial");
++                bare++;
++            }
++            CHECK(bare==1,"ordinary Binding reply must remain visible");
+             CHECK(reflector_packet(s,33,0,0,9100),"late reflector request missed trial");
+             d2k_nat_hook=saved;
+             reflector_packet(s,33,1,0,9200);
+@@ -796,6 +867,8 @@ int main(void) {
+     stun_suspect_direction();
+     live_trial();
+     generic_stun();
++    tg_reply_scope();
++    telegram_registration();
+     telegram_reflector();
+     discord_edge_ports();
+     discord_rotating_transactions();
